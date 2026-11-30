@@ -1,0 +1,38 @@
+{
+  "package_name": "transcribezero",
+  "version": "0.2.0-1",
+  "app_name": "TranscribeZero",
+  "bin_name": "transcribezero",
+  "description": "Offline voice recorder with optional self-hosted Ollama transcription",
+  "store": {
+    "summary": "Record voice offline on Cardputer Zero; transcribe with your Ollama server.",
+    "description": "Use the Cardputer Zero’s built-in microphone to record voice notes, interviews and meetings as WAV files on microSD. Recording and saving work offline. No external microphone, add-on cap, desktop app or account is required for recording.\n\nOptional speech-to-text transcription needs a network connection to an Ollama server you configure, with file transcription support and a compatible audio model. The Zero sends the recording to that server and saves the returned text next to the WAV. Automatic sync is off by default. This version transcribes speech; it doesn’t translate it into another language.\n\nOptional desktop companions for Windows 11 x64 and Debian/Ubuntu Linux can export, verify, play and organize recordings and transcripts over SSH. They are available under Releases in the linked GitHub repository. A desktop companion is not required for Ollama transcription.\n\nDeveloped for Tartanleaf.com by Greg Weir VA1GW",
+    "categories": [
+      "Media",
+      "Creative & Office"
+    ],
+    "screenshots": [
+      "screenshots/01-ready.png",
+      "screenshots/02-recording.png",
+      "screenshots/03-transcript.png",
+      "screenshots/04-ollama-setup.png"
+    ],
+    "icon": "packaging/icon.png",
+    "license": "MIT",
+    "source_repo": "https://github.com/gregweir/TranscribeZero",
+    "author": {
+      "github": "gregweir",
+      "display_name": "Greg Weir VA1GW"
+    },
+    "share_code": "TRNZ",
+    "permissions": {
+      "camera": false,
+      "microphone": true,
+      "imu": false,
+      "network": true,
+      "additional_hardware": false,
+      "background_service": false,
+      "external_display": false
+    }
+  }
+}

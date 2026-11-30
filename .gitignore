@@ -2,6 +2,8 @@
 !/.gitignore
 !/LICENSE
 !/README.md
+!/app-builder.json
+!/screenshots/
 !/docs/
 !/packaging/
 !/scripts/
@@ -16,6 +18,7 @@
 
 /packaging/*
 !/packaging/build_deb.py
+!/packaging/icon.png
 !/packaging/build_windows.py
 !/packaging/transcribezero
 !/packaging/transcribezero.desktop
@@ -42,3 +45,9 @@
 !/transcribezero/archive.py
 !/transcribezero/capture_process.py
 !/transcribezero/core.py
+
+/screenshots/*
+!/screenshots/01-ready.png
+!/screenshots/02-recording.png
+!/screenshots/03-transcript.png
+!/screenshots/04-ollama-setup.png

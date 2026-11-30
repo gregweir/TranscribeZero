@@ -1,8 +1,11 @@
 # TranscribeZero
 
+[![Latest release](https://img.shields.io/github/v/release/gregweir/TranscribeZero)](https://github.com/gregweir/TranscribeZero/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Record offline on the Cardputer Zero. Transcribe on your own network.**
 
-TranscribeZero turns the Linux Cardputer Zero into a pocket recorder for voice notes, interviews, and meetings. Recordings are saved to microSD, even when you're offline. When your Ollama server is reachable, the Zero sends it the audio for transcription and saves the returned text alongside the original WAV. The app runs on the Cardputer Zero and Cardputer Zero Lite with Linux installed.
+TranscribeZero turns the Linux Cardputer Zero into a pocket recorder for voice notes, interviews, and meetings. Recordings are saved to microSD, even when you're offline. When your Ollama server is reachable, the Zero sends it the audio for transcription and saves the returned text alongside the original WAV. The app runs on the Cardputer Zero and Cardputer Zero Lite with Linux installed. The built-in microphone is all you need to record. Network access and a compatible Ollama server are required only for transcription. TranscribeZero produces speech-to-text transcripts, not translations into another language.
 
 ## Why I built it
 
