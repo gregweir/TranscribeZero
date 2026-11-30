@@ -1,12 +1,24 @@
 # TranscribeZero
 
-**Offline voice recorder with self-hosted Ollama transcription.**
+**Record offline on the Cardputer Zero. Transcribe on your own network.**
 
-TranscribeZero is an offline voice recorder for the Linux Cardputer Zero. It saves audio to microSD and sends completed recordings to an Ollama server you choose. The server returns text, which the Zero saves alongside the original WAV. The app runs on the Cardputer Zero and its Lite variant with the Linux system installed.
+TranscribeZero turns the Linux Cardputer Zero into a pocket recorder for voice notes, interviews, and meetings. Recordings are saved to microSD, even when you're offline. When your Ollama server is reachable, the Zero sends it the audio for transcription and saves the returned text alongside the original WAV. The app runs on the Cardputer Zero and Cardputer Zero Lite with Linux installed.
+
+## Why I built it
+
+I wanted the convenience of a dedicated AI voice recorder without buying another device or paying a recurring transcription fee. The Cardputer Zero's built-in microphone, microSD storage, and Wi-Fi already gave me what I needed to record and sync. [Cardputer Zero hardware](https://docs.m5stack.com/en/CardputerZero)
+
+TranscribeZero is open source and requires no subscription. Run the open-source Ollama software with a local audio model on a computer you control. With that setup, your recordings and transcripts stay on your own devices and network. The optional Linux and Windows desktop apps let you export, play, and read recordings and review speaker labels.
+
+| Linux | Windows 11 |
+| :---: | :---: |
+| <a href="docs/images/desktop-linux.png"><img src="docs/images/desktop-linux.png" alt="TranscribeZero Desktop on Linux showing a sample meeting transcript" width="350"></a> | <a href="docs/images/desktop-windows.png"><img src="docs/images/desktop-windows.png" alt="TranscribeZero Desktop on Windows 11 showing a sample meeting transcript" width="350"></a> |
 
 ## Install on the Cardputer Zero
 
-Download the **ARM64 package** for the Zero and the **Linux desktop package** or **Windows x64 ZIP** for your computer. Each download has a SHA-256 checksum. The workstation archive provides the desktop and command-line tools for a manual Linux install. To build the Debian packages, use Python 3, Pillow (`python3-pil`) and `dpkg-deb`.
+Download the **ARM64 package** for the Zero and, optionally, the **Linux desktop package** or **Windows x64 ZIP** for your computer. Each download has a SHA-256 checksum. The workstation archive provides the desktop and command-line tools for a manual Linux install. [GitHub releases](https://github.com/gregweir/TranscribeZero/releases)
+
+To build the Debian packages from source, use Python 3, Pillow (`python3-pil`) and `dpkg-deb`.
 
 ```sh
 /usr/bin/python3 packaging/build_deb.py
@@ -17,7 +29,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 Transfer the package to the Zero using its SSH or ADB connection. From the folder containing the package **on the Zero**, install it with:
 
 ```sh
-sudo apt install ./transcribezero_0.2.0~rc.6-1_arm64.deb
+sudo apt install ./transcribezero_0.2.0-1_arm64.deb
 ```
 
 Open **TranscribeZero** in APPLaunch. If you only want to record, you can start immediately.
@@ -64,17 +76,15 @@ Audio capture uses the system's default PulseAudio input, including a PipeWire-m
 
 ## Install the desktop companion
 
-Install `transcribezero-desktop_0.2.0~rc.6-1_all.deb` on a Debian or Ubuntu desktop. Use your system package installer or run the following from the download folder on your computer.
+Install `transcribezero-desktop_0.2.0-1_all.deb` on a Debian or Ubuntu desktop. Use your system package installer or run the following from the download folder on your computer.
 
 ```sh
-sudo apt install ./transcribezero-desktop_0.2.0~rc.6-1_all.deb
+sudo apt install ./transcribezero-desktop_0.2.0-1_all.deb
 ```
 
 Open **TranscribeZero Desktop** from the applications menu. For a manual install, extract the workstation archive and launch `transcribezero-desktop` from it. That option needs Python 3.9 or later with Tkinter, Python venv support for speaker labeling, OpenSSH, rsync 3, and `xdg-open`. The Zero package installs its own rsync dependency.
 
 On **Windows 11 x64**, extract the entire Windows ZIP and launch `TranscribeZero.exe` inside the extracted folder. The app uses the Windows OpenSSH Client feature to copy recordings over SFTP. For playback it opens WAVs in your default audio player. Windows stores desktop settings and speaker models under `%LOCALAPPDATA%\transcribezero`.
-
-[Linux desktop screenshot](docs/images/desktop-linux.png) · [Windows desktop screenshot](docs/images/desktop-windows.png)
 
 ### Connect the desktop and the Zero
 

@@ -11,7 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "transcribezero"
 DESKTOP = "transcribezero-desktop"
-VERSION = "0.2.0~rc.6-1"
+VERSION = "0.2.0-1"
 MAINTAINER = "Greg Weir VA1GW <gweir@tartanleaf.com>"
 WORKSTATION_SCRIPTS = (DESKTOP, "transcribezero-export", "transcribezero-speakers")
 DOCUMENTATION = ("README.md", "docs/images/desktop-linux.png", "docs/images/desktop-windows.png")
