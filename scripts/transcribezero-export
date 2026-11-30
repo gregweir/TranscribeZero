@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Copy recordings from a Cardputer Zero and reclaim space after verification."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+
+HOST = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*")
+STEM = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}Z-[0-9a-f]{10}")
+
+
+def config_path():
+    root = os.environ.get("XDG_CONFIG_HOME")
+    if os.name == "nt" and not root:
+        root = os.environ.get("LOCALAPPDATA")
+    root = root or Path.home() / ".config"
+    return Path(root) / "transcribezero" / "export.json"
+
+
+def validate(config):
+    if (not isinstance(config, dict) or config.keys() != {"host", "destination", "remote_data_dir"}
+            or any(not isinstance(value, str) for value in config.values())):
+        raise ValueError("Invalid configuration. Run configure again.")
+    if not HOST.fullmatch(config["host"]):
+        raise ValueError("Enter an SSH alias, hostname, or user@host")
+    if not Path(config["destination"]).is_absolute():
+        raise ValueError("The destination must be an absolute path")
+    remote = config["remote_data_dir"]
+    if remote and (not remote.startswith("/") or any(ord(character) < 32 for character in remote)):
+        raise ValueError("Use an absolute path for the remote data folder")
+    return config
+
+
+def configure(path, args):
+    destination = args.destination or Path.home() / "Documents" / "TranscribeZero"
+    config = validate({
+        "host": args.host,
+        "destination": str(destination.expanduser().resolve()),
+        "remote_data_dir": args.remote_data_dir or "",
+    })
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    output = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temporary = Path(output.name)
+    try:
+        with output:
+            json.dump(config, output, indent=2)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print(f"Saved export configuration to {path}")
+    print(f"Destination: {config['destination']}")
+
+
+def call_device(config, mode, manifest=None):
+    command = ["transcribezero"]
+    if config["remote_data_dir"]:
+        command.extend(("--data-dir", config["remote_data_dir"]))
+    command.append(mode)
+    return ssh_device(config, command, manifest)
+
+
+def ssh_client(name):
+    if os.name == "nt":
+        native = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32/OpenSSH" / f"{name}.exe"
+        if native.is_file():
+            return str(native)
+    return name
+
+
+def ssh_device(config, command, manifest=None):
+    options = {"stdin": subprocess.DEVNULL} if manifest is None else {"input": json.dumps(manifest)}
+    ssh = [ssh_client("ssh"), "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=8"]
+    if os.environ.get("TRANSCRIBEZERO_SSH_BATCH") == "1":
+        ssh.extend(("-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"))
+    result = subprocess.run(
+        [*ssh, "--", config["host"], shlex.join(command)],
+        encoding="utf-8", stdout=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **options,
+    )
+    if result.returncode:
+        raise ValueError("The Zero rejected the request. Check SSH and the installed TranscribeZero version.")
+    return result.stdout
+
+
+def export(config, *, record_backup=False):
+    remote = json.loads(call_device(config, "--export-directory"))
+    if not isinstance(remote, str) or not remote.startswith("/") or any(ord(c) < 32 for c in remote):
+        raise ValueError("The Zero did not report an absolute recording directory")
+    destination = Path(config["destination"])
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "nt":
+        copy_sftp(config, remote, destination)
+    else:
+        copy_rsync(config, remote, destination)
+    print(f"Export folder: {destination}")
+    if record_backup:
+        verified = matched_pairs(config, durable=True)
+        if verified:
+            flush_destination(destination)
+        print(call_device(config, "--register-backups", verified).strip())
+        if not verified:
+            print("No completed pairs matched both computer copies. The Zero kept all recordings.")
+
+
+def copy_rsync(config, remote, destination):
+    shell = "ssh"
+    if os.environ.get("TRANSCRIBEZERO_SSH_BATCH") == "1":
+        shell += " -o BatchMode=yes -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes -o ConnectTimeout=8"
+    subprocess.run(
+        ["rsync", "-rt", f"--rsh={shell}", "--protect-args", "--ignore-existing", "--omit-dir-times",
+         "--chmod=F600", "--exclude=*/", "--include=/*.wav", "--include=/*.txt", "--exclude=*",
+         "--", f"{config['host']}:{remote.rstrip('/')}/", f"{destination}/"],
+        check=True,
+    )
+
+
+def publish_download(source, destination):
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+        move.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+        move.restype = wintypes.BOOL
+        if not move(str(source), str(destination), 0x8):  # MOVEFILE_WRITE_THROUGH, without replacement.
+            error = ctypes.get_last_error()
+            if error not in (80, 183):  # ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS.
+                raise ctypes.WinError(error)
+    else:
+        try:
+            os.link(source, destination)
+        except FileExistsError:
+            pass
+
+
+def copy_sftp(config, remote, destination):
+    listing = ssh_device(config, ["find", remote, "-maxdepth", "1", "-type", "f", "-printf", "%f\\0"])
+    names = sorted({name for name in listing.split("\0")
+                    if name.endswith((".wav", ".txt")) and STEM.fullmatch(name[:-4])
+                    and not os.path.lexists(destination / name)})
+    if not names:
+        return
+    remote_folder = remote.rstrip("/")
+    with tempfile.TemporaryDirectory(prefix=".transcribezero-download-", dir=destination) as directory:
+        staging = Path(directory)
+        commands = []
+        for name in names:
+            path = f"{remote_folder}/{name}"
+            quoted = re.sub(r'([\\"*?\[\]])', r'\\\1', path)
+            commands.append(f'get "{quoted}" {name}\n')
+        subprocess.run([ssh_client("sftp"), "-q", "-b", "-", "-o", "StrictHostKeyChecking=yes",
+                        "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10",
+                        "-o", "ServerAliveCountMax=3", "--", config["host"]],
+                       cwd=staging, input="".join(commands), encoding="utf-8", check=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        for name in names:
+            with (staging / name).open("r+b") as source:
+                os.fsync(source.fileno())
+            publish_download(staging / name, destination / name)
+
+
+def file_hash(path, durable=False):
+    try:
+        if os.name == "nt":
+            entry = path.lstat()
+            if not stat.S_ISREG(entry.st_mode) or entry.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return None
+            descriptor = os.open(path, (os.O_RDWR if durable else os.O_RDONLY) | os.O_BINARY)
+        else:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as source:
+            opened = os.fstat(source.fileno())
+            if not stat.S_ISREG(opened.st_mode) or (os.name == "nt" and not os.path.samestat(entry, opened)):
+                return None
+            result = hashlib.sha256()
+            for block in iter(lambda: source.read(262144), b""):
+                result.update(block)
+            if durable:
+                os.fsync(source.fileno())
+            return result.hexdigest()
+    except OSError:
+        return None
+
+
+def matches(destination, stem, expected, durable=False):
+    return all(file_hash(destination / f"{stem}.{suffix}", durable) == expected[suffix]
+               for suffix in ("wav", "txt"))
+
+
+def matched_pairs(config, durable=False):
+    inventory = json.loads(call_device(config, "--export-inventory"))
+    if not isinstance(inventory, dict):
+        raise ValueError("The Zero did not return a recording inventory")
+    destination = Path(config["destination"])
+    for stem, hashes in inventory.items():
+        if (not STEM.fullmatch(stem) or not isinstance(hashes, dict)
+                or hashes.keys() != {"wav", "txt"}
+                or any(not isinstance(h, str) or not re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes.values())):
+            raise ValueError("The Zero returned an invalid recording inventory")
+    return {stem: digests for stem, digests in inventory.items() if matches(destination, stem, digests, durable)}
+
+
+def flush_destination(destination):
+    if os.name == "nt":
+        return  # Files are flushed above, and new names are committed with MoveFileExW write-through.
+    for directory in (destination, *destination.parents):
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def cleanup(config, apply):
+    if apply:
+        call_device(config, "--recover-cleanup")
+    destination = Path(config["destination"])
+    verified = matched_pairs(config)
+    if not verified:
+        print("No matching WAV and transcript pairs are ready for cleanup.")
+        return
+    print(f"{len(verified)} verified pair(s) on {config['host']} can be removed. Copies stay in {destination}.")
+    for stem in verified:
+        print(f"  {stem}.wav and {stem}.txt")
+    if not apply:
+        print("Preview only. Close the app on the Zero and rerun cleanup --apply to confirm.")
+        return
+    if input("Type DELETE to remove these recordings from the Zero: ").strip() != "DELETE":
+        print("Cleanup cancelled.")
+        return
+    if any(not matches(destination, stem, digests, durable=True) for stem, digests in verified.items()):
+        raise ValueError("An exported copy changed or could not be flushed to disk. Run cleanup again.")
+    flush_destination(destination)
+    print(call_device(config, "--prune-exported", verified).strip())
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=config_path(), help="use a different settings file")
+    modes = parser.add_subparsers(dest="mode", required=True)
+    setup = modes.add_parser("configure", help="save your SSH host and export folder")
+    setup.add_argument("host")
+    setup.add_argument("destination", type=Path, nargs="?")
+    setup.add_argument("--remote-data-dir", help="custom app data directory on the Zero")
+    copy = modes.add_parser("export", help="copy completed WAV and text files to your computer")
+    copy.add_argument("--record-backup", action="store_true", help="verify matches for the Storage screen on the Zero")
+    clean = modes.add_parser("cleanup", help="preview or remove recording pairs with matching copies")
+    clean.add_argument("--apply", action="store_true", help="ask for confirmation after preview")
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+
+    try:
+        if args.mode == "configure":
+            configure(args.config, args)
+            return 0
+        try:
+            config = validate(json.loads(args.config.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            raise ValueError("Run transcribezero-export configure first.") from None
+        if args.mode == "export":
+            export(config, record_backup=args.record_backup)
+        else:
+            cleanup(config, args.apply)
+    except (OSError, ValueError, EOFError, subprocess.CalledProcessError) as error:
+        print(f"TranscribeZero export: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

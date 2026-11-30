@@ -1,0 +1,678 @@
+#!/usr/bin/python3
+"""Workstation companion for TranscribeZero recordings."""
+
+import argparse
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+from queue import Empty, Queue
+import runpy
+import subprocess
+import sys
+from threading import Thread
+from types import SimpleNamespace
+
+
+SCRIPTS = Path(__file__).resolve().parent
+WORKERS = {"transcribezero-export": "transcribezero_export_worker",
+           "transcribezero-speakers": "transcribezero_speakers_worker"}
+
+
+def console_python():
+    interpreter = Path(sys.executable)
+    if os.name == "nt" and interpreter.name.lower() == "pythonw.exe":
+        return str(interpreter.with_name("python.exe"))
+    return sys.executable
+
+
+def worker_command(script, *args, python=None):
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--worker", script, *args]
+    return [python or console_python(), SCRIPTS / script, *args]
+
+
+def load_worker(script):
+    if getattr(sys, "frozen", False):
+        return vars(importlib.import_module(WORKERS[script]))
+    return runpy.run_path(str(SCRIPTS / script))
+
+
+class Workstation:
+    def __init__(self, config_path=None):
+        self.export_tools = load_worker("transcribezero-export")
+        self.speakers = load_worker("transcribezero-speakers")
+        self.config_path = config_path if config_path is not None else self.export_tools["config_path"]()
+        self.speaker_environment = self.speakers["models_directory"]().parent / "speaker-env"
+
+    def default_settings(self):
+        return {"host": "", "destination": str(Path.home() / "Documents" / "TranscribeZero"),
+                "remote_data_dir": ""}
+
+    def load_settings(self):
+        try:
+            return self.export_tools["validate"](json.loads(self.config_path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return self.default_settings()
+
+    def save_settings(self, settings):
+        if not settings["destination"].strip():
+            raise ValueError("Choose an export folder.")
+        self.export_tools["configure"](self.config_path, SimpleNamespace(
+            host=settings["host"].strip(), destination=Path(settings["destination"]).expanduser(),
+            remote_data_dir=settings["remote_data_dir"].strip(),
+        ))
+        return self.load_settings()
+
+    @staticmethod
+    def run_command(command, **options):
+        if os.name == "nt":
+            options["creationflags"] = subprocess.CREATE_NO_WINDOW
+            options["encoding"] = "utf-8"
+            options["env"] = {**options.get("env", os.environ), "PYTHONIOENCODING": "utf-8"}
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, errors="replace", **options)
+        if result.returncode:
+            diagnostics = "\n".join(part.strip() for part in (result.stderr, result.stdout) if part.strip())
+            raise ValueError(diagnostics[:1400] or f"The command exited with status {result.returncode}.")
+        return result.stdout.strip()
+
+    def export(self):
+        return self.run_command(worker_command(
+            "transcribezero-export", "--config", self.config_path,
+            "export", "--record-backup",
+        ), env={**os.environ, "TRANSCRIBEZERO_SSH_BATCH": "1"})
+
+    @staticmethod
+    def recordings(destination):
+        try:
+            audio = [path for path in destination.iterdir() if path.suffix.lower() == ".wav" and path.is_file()]
+        except FileNotFoundError:
+            return []
+        return sorted(audio, reverse=True)
+
+    @staticmethod
+    def original_transcript(audio):
+        original = audio.with_suffix(".txt")
+        if not original.is_file():
+            return "The original transcript is unavailable. Sync on the Zero and export again when it is ready."
+        return original.read_text(encoding="utf-8", errors="replace") or "The original transcript is empty."
+
+    @staticmethod
+    def has_labels(audio):
+        return any(audio.with_suffix(suffix).exists() for suffix in (".speakers.json", ".speakers.txt"))
+
+    def speaker_transcript(self, audio):
+        metadata = audio.with_suffix(".speakers.json")
+        if not metadata.is_file():
+            transcript = audio.with_suffix(".speakers.txt")
+            if transcript.is_file():
+                return transcript.read_text(encoding="utf-8", errors="replace"), {}, {}
+            return "Select Label Speakers to generate a local, timestamped transcript.", {}, {}
+        annotation = json.loads(metadata.read_text(encoding="utf-8"))
+        speakers = sorted({turn["speaker"] for turn in annotation["turns"] if turn["speaker"] is not None})
+        names = {number: annotation["names"].get(str(number), "") for number in speakers}
+        suggestions = {number: name for number, name in self.speakers["suggest_names"](annotation).items()
+                       if number in names and not names[number]}
+        return self.speakers["render"](annotation) or "The speaker pass found no words.", names, suggestions
+
+    def setup_speakers(self, progress, detector="sherpa"):
+        python = self.environment_python()
+        if not getattr(sys, "frozen", False):
+            pip = python.with_name("pip.exe" if os.name == "nt" else "pip")
+            if not python.is_file() or not pip.is_file():
+                progress("Preparing the local speaker environment…")
+                self.run_command([console_python(), "-m", "venv", self.speaker_environment])
+            progress("Installing speaker libraries…")
+            libraries = ["faster-whisper>=1.2,<2"]
+            if detector == "sherpa":
+                libraries.append("sherpa-onnx>=1.12,<2")
+            self.run_command([python, "-m", "pip", "--disable-pip-version-check", "--no-input", "install", *libraries])
+        progress("Downloading speaker models…")
+        command = worker_command("transcribezero-speakers", "setup", python=python)
+        if detector == "nemotron":
+            command.extend(["--detector", detector])
+        return self.run_command(command)
+
+    def environment_python(self):
+        return self.speaker_environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+    def label(self, audio, count, replace=False, detector="sherpa"):
+        python = self.environment_python()
+        command = worker_command("transcribezero-speakers", "label", audio, python=python if python.is_file() else None)
+        if count:
+            command.extend(["--speaker-count", str(count)])
+        if replace:
+            command.append("--replace")
+        if detector == "nemotron":
+            command.extend(["--detector", detector])
+        return self.run_command(command)
+
+    def rename(self, audio, number, name):
+        return self.run_command(worker_command("transcribezero-speakers", "rename", audio, str(number), "--", name))
+
+    @staticmethod
+    def correction_snapshot(audio):
+        data = audio.with_suffix(".speakers.json").read_bytes()
+        return json.loads(data), hashlib.sha256(data).hexdigest()
+
+    def assign(self, audio, turn, speaker, merge, revision):
+        command = worker_command("transcribezero-speakers", "assign", audio, str(turn), str(speaker),
+                                 "--revision", revision)
+        if merge:
+            command.append("--all-turns")
+        return self.run_command(command)
+
+
+class DesktopWindow:
+    def __init__(self, root, tools):
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk
+        from tkinter.scrolledtext import ScrolledText
+
+        self.root = root
+        self.tools = tools
+        self.filedialog = filedialog
+        self.messagebox = messagebox
+        self.events = Queue()
+        self.finish_job = None
+        self.audio_paths = []
+        self.names = {}
+        self.suggestions = {}
+        self.status = tk.StringVar()
+
+        root.title("TranscribeZero Workstation")
+        root.minsize(710, 630)
+        root.geometry("1060x760")
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        main = ttk.Frame(root, padding=12)
+        main.pack(fill="both", expand=True)
+
+        config = ttk.LabelFrame(main, text="Export settings", padding=10)
+        config.pack(fill="x", pady=(0, 10))
+        config.columnconfigure(1, weight=1)
+        self.fields = {}
+        for row, (key, title) in enumerate((
+            ("host", "Zero SSH host"), ("destination", "Export folder"), ("remote_data_dir", "Custom Zero folder"),
+        )):
+            self.fields[key] = tk.StringVar()
+            ttk.Label(config, text=title).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=3)
+            ttk.Entry(config, textvariable=self.fields[key]).grid(row=row, column=1, sticky="ew", pady=3)
+        ttk.Button(config, text="Browse…", command=self.browse).grid(row=1, column=2, padx=(8, 0))
+        ttk.Label(config, text="Leave blank for the Zero’s default data folder.").grid(row=2, column=2, padx=(8, 0))
+        ttk.Label(config, text="Use the Zero’s app login and a trusted SSH key.",
+                  wraplength=645).grid(row=3, column=0, columnspan=3, sticky="w", pady=(5, 0))
+
+        commands = ttk.Frame(main)
+        commands.pack(fill="x", pady=(0, 10))
+        self.save_button = ttk.Button(commands, text="Save Settings", command=self.save_settings)
+        self.save_button.pack(side="left")
+        self.export_button = ttk.Button(commands, text="Export & Verify Backup", command=self.export)
+        self.export_button.pack(side="left", padx=7)
+        ttk.Button(commands, text="Open Export Folder", command=self.open_folder).pack(side="left")
+        self.setup_button = ttk.Button(commands, text="Set Up Speakers…", command=self.setup_speakers)
+        self.setup_button.pack(side="right")
+
+        panes = ttk.Panedwindow(main, orient="horizontal")
+        panes.pack(fill="both", expand=True)
+        recordings = ttk.LabelFrame(panes, text="Recordings", padding=8)
+        panes.add(recordings, weight=1)
+        listing = ttk.Frame(recordings)
+        listing.pack(fill="both", expand=True)
+        self.listing = tk.Listbox(listing, width=36, exportselection=False)
+        scrollbar = ttk.Scrollbar(listing, orient="vertical", command=self.listing.yview)
+        self.listing.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.listing.pack(side="left", fill="both", expand=True)
+        self.listing.bind("<<ListboxSelect>>", self.refresh_transcripts)
+        self.listing.bind("<Double-Button-1>", self.play)
+        recording_actions = ttk.Frame(recordings)
+        recording_actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(recording_actions, text="Refresh", command=self.refresh_recordings).pack(side="left")
+        self.play_button = ttk.Button(recording_actions, text="Play Audio", command=self.play)
+        self.play_button.pack(side="left", padx=(8, 0))
+
+        transcripts = ttk.Frame(panes, padding=(5, 0, 0, 0))
+        panes.add(transcripts, weight=3)
+        self.tabs = ttk.Notebook(transcripts)
+        self.tabs.pack(fill="both", expand=True)
+        original = ttk.Frame(self.tabs, padding=8)
+        self.speakers_tab = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(original, text="Original Transcript")
+        self.tabs.add(self.speakers_tab, text="Speaker Transcript")
+        self.original_text = ScrolledText(original, height=10, width=32, wrap="word", state="disabled")
+        self.original_text.pack(fill="both", expand=True)
+        self.labelled_text = ScrolledText(self.speakers_tab, height=10, width=32, wrap="word", state="disabled")
+        self.labelled_text.pack(fill="both", expand=True)
+
+        label_actions = ttk.Frame(self.speakers_tab)
+        label_actions.pack(fill="x", pady=(8, 0))
+        self.label_button = ttk.Button(label_actions, text="Label Speakers", command=self.label)
+        self.label_button.pack(side="left")
+        self.count = tk.StringVar()
+        ttk.Label(label_actions, text="Speaker count (optional)").pack(side="left", padx=(12, 6))
+        self.count_entry = ttk.Entry(label_actions, textvariable=self.count, width=5)
+        self.count_entry.pack(side="left")
+        self.correct_button = ttk.Button(label_actions, text="Correct Labels…", command=self.correct_labels)
+        self.correct_button.pack(side="left", padx=(12, 0))
+
+        detector_actions = ttk.Frame(self.speakers_tab)
+        detector_actions.pack(fill="x", pady=(8, 0))
+        ttk.Label(detector_actions, text="Detector").pack(side="left")
+        self.detector_menu = ttk.Combobox(detector_actions, values=("Standard", "Nemotron (experimental)"),
+                                          state="readonly", width=24)
+        self.detector_menu.pack(side="left", padx=(8, 0))
+        self.detector_menu.current(0)
+        self.detector_menu.bind("<<ComboboxSelected>>", lambda _event: self.update_buttons())
+
+        names = ttk.LabelFrame(self.speakers_tab, text="Speaker Names", padding=8)
+        names.pack(fill="x", pady=(8, 0))
+        names.columnconfigure(1, weight=1)
+        self.speaker = ttk.Combobox(names, width=12, state="disabled")
+        self.speaker.grid(row=0, column=0, sticky="w", padx=(0, 6))
+        self.speaker.bind("<<ComboboxSelected>>", self.show_name)
+        self.name = tk.StringVar()
+        self.name_entry = ttk.Entry(names, textvariable=self.name)
+        self.name_entry.grid(row=0, column=1, sticky="ew")
+        self.name_entry.bind("<Return>", self.save_name)
+        self.name_button = ttk.Button(names, text="Save Name", command=self.save_name)
+        self.name_button.grid(row=0, column=2, padx=(6, 0))
+        self.suggestion = tk.StringVar()
+        ttk.Label(names, textvariable=self.suggestion, wraplength=310).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(6, 0),
+        )
+        self.suggestion_button = ttk.Button(names, text="Use Suggestion", command=self.use_suggestion)
+        self.suggestion_button.grid(row=1, column=2, pady=(6, 0), padx=(6, 0))
+
+        ttk.Separator(main).pack(fill="x", pady=(8, 6))
+        ttk.Label(main, textvariable=self.status, wraplength=660).pack(fill="x")
+        try:
+            settings = self.tools.load_settings()
+            self.status.set("Choose an SSH host and export folder, or open a folder with existing recordings."
+                            if not settings["host"] else "Ready.")
+        except (OSError, ValueError) as error:
+            settings = self.tools.default_settings()
+            self.status.set("Export settings could not be loaded. Enter your host and folder to save them again.")
+            self.messagebox.showerror("Export settings", str(error), parent=self.root)
+        self.apply_settings(settings)
+        root.after(100, self.check_events)
+
+    @property
+    def audio(self):
+        selection = self.listing.curselection()
+        return self.audio_paths[selection[0]] if selection else None
+
+    @property
+    def speaker_number(self):
+        index = self.speaker.current()
+        return list(self.names)[index] if index >= 0 else None
+
+    def close(self):
+        if self.finish_job is None:
+            self.root.destroy()
+        else:
+            self.messagebox.showinfo("Work in progress", "Wait for the current task to finish before closing.",
+                                     parent=self.root)
+
+    def browse(self):
+        initial = Path(self.fields["destination"].get()).expanduser()
+        folder = self.filedialog.askdirectory(initialdir=initial if initial.is_dir() else Path.home(),
+                                             parent=self.root, title="Choose an export or recordings folder")
+        if folder:
+            self.fields["destination"].set(folder)
+            self.refresh_recordings()
+
+    def apply_settings(self, settings):
+        for key, value in settings.items():
+            self.fields[key].set(value)
+        self.refresh_recordings()
+
+    def save_settings(self):
+        fields = {key: value.get() for key, value in self.fields.items()}
+
+        def saved(settings):
+            self.apply_settings(settings)
+            self.status.set("Export settings saved.")
+
+        self.start_job("Saving export settings…", lambda: self.tools.save_settings(fields), saved)
+
+    def export(self):
+        fields = {key: value.get() for key, value in self.fields.items()}
+
+        def copy():
+            self.tools.save_settings(fields)
+            return self.tools.export()
+
+        def copied(output):
+            self.apply_settings(self.tools.load_settings())
+            self.status.set(output.replace("\n", "  ") or "Export and backup verification finished.")
+
+        self.start_job("Copying recordings and verifying backups…", copy, copied)
+
+    def open_folder(self):
+        self.open_path(Path(self.fields["destination"].get()).expanduser())
+
+    def play(self, _event=None):
+        if self.audio is not None:
+            self.open_path(self.audio)
+
+    def open_path(self, path):
+        if not path.is_absolute() or not path.exists():
+            self.status.set("Choose an existing export folder or export recordings first.")
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(str(path))
+                return
+            opener = subprocess.Popen(["xdg-open", path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as error:
+            self.messagebox.showerror("Open file", str(error), parent=self.root)
+            return
+
+        def check_opener():
+            code = opener.poll()
+            if code is None:
+                self.root.after(500, check_opener)
+            elif code:
+                self.messagebox.showerror("Open file", "Check that a default application is set for this file type.",
+                                          parent=self.root)
+
+        check_opener()
+
+    def refresh_recordings(self):
+        current = self.audio
+        directory = Path(self.fields["destination"].get()).expanduser()
+        try:
+            self.audio_paths = self.tools.recordings(directory) if directory.is_absolute() else []
+        except OSError as error:
+            self.audio_paths = []
+            self.status.set(f"Could not list recordings. {error}")
+        self.listing.delete(0, "end")
+        for path in self.audio_paths:
+            self.listing.insert("end", path.name)
+        if self.audio_paths:
+            index = self.audio_paths.index(current) if current in self.audio_paths else 0
+            self.listing.selection_set(index)
+            self.listing.see(index)
+        self.refresh_transcripts()
+
+    @staticmethod
+    def display(widget, text):
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text)
+        widget.configure(state="disabled")
+
+    def refresh_transcripts(self, _event=None):
+        audio = self.audio
+        self.names = {}
+        self.suggestions = {}
+        original = labelled = "Choose a recording from the export folder."
+        if audio:
+            try:
+                original = self.tools.original_transcript(audio)
+            except OSError as error:
+                original = f"Could not open the original transcript. {error}"
+            try:
+                labelled, self.names, self.suggestions = self.tools.speaker_transcript(audio)
+            except (KeyError, TypeError, OSError, ValueError) as error:
+                labelled = f"Could not open the speaker transcript. {error}"
+        previous = self.speaker.get()
+        choices = [f"Speaker {number}" for number in self.names]
+        self.speaker.configure(values=choices)
+        if choices:
+            self.speaker.current(choices.index(previous) if previous in choices else 0)
+        else:
+            self.speaker.set("")
+        self.display(self.original_text, original)
+        self.display(self.labelled_text, labelled)
+        self.label_button.configure(text="Re-label Speakers…" if audio and self.tools.has_labels(audio)
+                                    else "Label Speakers")
+        self.show_name()
+        self.update_buttons()
+
+    def setup_speakers(self):
+        detector = self.speaker_detector()
+        prompt = ("Download Nemotron and its CPU runtime (about 117 MB) for local speaker detection?"
+                  if detector == "nemotron" else "Download speaker libraries and models for local processing?")
+        if self.messagebox.askokcancel("Set up speakers", prompt, parent=self.root):
+            self.start_job("Preparing speaker tools…", lambda: self.tools.setup_speakers(self.progress, detector),
+                           lambda _output: self.status.set("Speaker tools are ready."))
+
+    def speaker_detector(self):
+        return "nemotron" if self.detector_menu.current() == 1 else "sherpa"
+
+    def label(self):
+        audio = self.audio
+        if audio is None:
+            return
+        self.tabs.select(self.speakers_tab)
+        detector = self.speaker_detector()
+        count = self.count.get().strip() if detector == "sherpa" else ""
+        if count and (not count.isascii() or not count.isdecimal() or not count.strip("0")):
+            self.status.set("Enter a positive speaker count, or leave it blank to estimate it.")
+            return
+        replace = self.tools.has_labels(audio)
+        if replace and not self.messagebox.askokcancel(
+            "Re-label Speakers",
+            "Run speaker detection again? The previous labels and names will be saved in the speaker history folder.",
+            parent=self.root,
+        ):
+            return
+
+        def labelled(_output):
+            if self.audio == audio:
+                self.refresh_transcripts()
+                if count and len(self.names) != int(count):
+                    self.status.set(f"Requested {int(count)} speakers. Detected {len(self.names)} in the transcript.")
+                    return
+            self.status.set(f"Speaker transcript ready for {audio.name}.")
+
+        self.start_job(f"Labelling speakers in {audio.name}…",
+                       lambda: self.tools.label(audio, count, replace, detector), labelled)
+
+    def show_name(self, _event=None):
+        number = self.speaker_number
+        self.name.set(self.names.get(number, ""))
+        suggestion = self.suggestions.get(number)
+        self.suggestion.set(f"Possible name from speech: {suggestion}" if suggestion else "")
+        self.update_buttons()
+
+    def correct_labels(self):
+        import tkinter as tk
+        from tkinter import ttk
+
+        audio = self.audio
+        if audio is None:
+            return
+        try:
+            annotation, revision = self.tools.correction_snapshot(audio)
+            turns = annotation["turns"]
+            names = annotation["names"]
+        except (KeyError, TypeError, OSError, ValueError) as error:
+            self.status.set(f"Could not open the speaker labels. {error}")
+            return
+        if not turns:
+            self.status.set("There are no speaker turns to correct.")
+            return
+
+        speaker_name = self.tools.speakers["speaker_name"]
+        turn_time = self.tools.speakers["turn_time"]
+        speakers = sorted({turn["speaker"] for turn in turns if turn["speaker"] is not None})
+        destinations = [None, *speakers, "new"]
+        labels = {None: "Unassigned", "new": "New speaker"}
+        for number in speakers:
+            name = names.get(str(number))
+            labels[number] = f"Speaker {number} — {name}" if name else f"Speaker {number}"
+        window = tk.Toplevel(self.root)
+        window.title("Correct Speaker Labels")
+        window.transient(self.root)
+        panel = ttk.Frame(window, padding=12)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="Select a turn and choose its speaker.").pack(anchor="w", pady=(0, 5))
+        body = ttk.Frame(panel)
+        body.pack(fill="both", expand=True)
+        listing = tk.Listbox(body, width=76, height=12, exportselection=False)
+        scrollbar = ttk.Scrollbar(body, command=listing.yview)
+        listing.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        listing.pack(side="left", fill="both", expand=True)
+        for turn in turns:
+            preview = " ".join(turn["text"].split())
+            listing.insert("end", f"{turn_time(turn)}   {speaker_name(turn['speaker'], names)}   {preview}")
+
+        controls = ttk.Frame(panel)
+        controls.pack(fill="x", pady=(8, 0))
+        ttk.Label(controls, text="Assign to").pack(side="left")
+        choice = ttk.Combobox(controls, values=[labels[number] for number in destinations], state="readonly", width=22)
+        choice.pack(side="left", padx=(6, 8))
+        merge = tk.BooleanVar(master=window, value=False)
+        merge_button = ttk.Checkbutton(controls, text="All turns with this label", variable=merge)
+        merge_button.pack(side="left")
+
+        def select_turn(_event=None):
+            if not listing.curselection():
+                return
+            source = turns[listing.curselection()[0]]["speaker"]
+            choice.current(destinations.index(source))
+            merge.set(False)
+            merge_button.configure(state="disabled" if source is None else "normal")
+
+        def save():
+            selected = listing.curselection()
+            if not selected or choice.current() < 0:
+                return
+            index = selected[0]
+            target = destinations[choice.current()]
+            if target == turns[index]["speaker"]:
+                window.destroy()
+                return
+            all_turns = merge.get()
+            window.destroy()
+
+            def saved(_output):
+                if self.audio == audio:
+                    self.refresh_transcripts()
+                self.status.set("Speaker labels updated.")
+
+            self.start_job("Saving speaker labels…",
+                           lambda: self.tools.assign(audio, index + 1, target or 0, all_turns, revision), saved)
+
+        ttk.Button(controls, text="Save", command=save).pack(side="right", padx=(6, 0))
+        ttk.Button(controls, text="Cancel", command=window.destroy).pack(side="right")
+        listing.bind("<<ListboxSelect>>", select_turn)
+        listing.selection_set(0)
+        select_turn()
+        window.bind("<Escape>", lambda _event: window.destroy())
+        window.grab_set()
+        listing.focus_set()
+
+    def use_suggestion(self):
+        if self.speaker_number in self.suggestions:
+            self.name.set(self.suggestions[self.speaker_number])
+            self.name_entry.focus_set()
+
+    def save_name(self, _event=None):
+        audio, number, name = self.audio, self.speaker_number, self.name.get().strip()
+        if audio is None or number is None or self.finish_job is not None:
+            return
+        if not name:
+            self.status.set("Enter a name to save it.")
+            return
+
+        def renamed(_output):
+            if self.audio == audio:
+                self.refresh_transcripts()
+            self.status.set(f"Saved the name for Speaker {number} in {audio.name}.")
+
+        self.start_job("Saving speaker name…", lambda: self.tools.rename(audio, number, name), renamed)
+
+    def update_buttons(self):
+        busy = self.finish_job is not None
+        active = "disabled" if busy else "normal"
+        for button in (self.save_button, self.export_button, self.setup_button):
+            button.configure(state=active)
+        self.play_button.configure(state="normal" if self.audio else "disabled")
+        self.label_button.configure(state=active if self.audio else "disabled")
+        self.detector_menu.configure(state="disabled" if busy else "readonly")
+        self.count_entry.configure(state=active if self.speaker_detector() == "sherpa" else "disabled")
+        has_speaker_metadata = self.audio and self.audio.with_suffix(".speakers.json").is_file()
+        self.correct_button.configure(state=active if has_speaker_metadata else "disabled")
+        self.speaker.configure(state="readonly" if self.names else "disabled")
+        number = self.speaker_number
+        for widget in (self.name_entry, self.name_button):
+            widget.configure(state=active if number is not None else "disabled")
+        self.suggestion_button.configure(state=active if number in self.suggestions else "disabled")
+
+    def progress(self, message):
+        self.events.put(("progress", message))
+
+    def start_job(self, status, work, complete):
+        if self.finish_job is not None:
+            return
+        self.finish_job = complete
+        self.status.set(status)
+        self.update_buttons()
+
+        def run():
+            try:
+                self.events.put(("complete", work()))
+            except Exception as error:
+                self.events.put(("error", str(error)))
+
+        Thread(target=run, daemon=True).start()
+
+    def check_events(self):
+        try:
+            while True:
+                outcome, value = self.events.get_nowait()
+                if outcome == "progress":
+                    self.status.set(value)
+                    continue
+                complete, self.finish_job = self.finish_job, None
+                self.update_buttons()
+                if outcome == "complete":
+                    try:
+                        complete(value)
+                        continue
+                    except (OSError, ValueError) as error:
+                        value = str(error)
+                self.refresh_recordings()
+                self.status.set("The task could not finish. Check the details and try again.")
+                self.messagebox.showerror("TranscribeZero Workstation", value, parent=self.root)
+        except Empty:
+            pass
+        self.root.after(100, self.check_events)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) >= 2 and argv[0] == "--worker" and argv[1] in WORKERS:
+        if os.name == "nt" and getattr(sys, "frozen", False) and argv[1] == "transcribezero-export":
+            import ctypes
+
+            ctypes.windll.kernel32.SetDllDirectoryW(None)
+        return load_worker(argv[1])["main"](argv[2:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, help="use a different export settings file")
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("TranscribeZero Workstation needs Python Tkinter (python3-tk on Debian).", file=sys.stderr)
+        return 1
+    try:
+        root = tk.Tk()
+    except tk.TclError as error:
+        print(f"TranscribeZero Workstation needs a graphical desktop. {error}", file=sys.stderr)
+        return 1
+    DesktopWindow(root, Workstation(args.config))
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,11 @@
+#!/usr/bin/python3
+from pathlib import Path
+import signal
+import sys
+
+# Keep the app's modules inside its own package directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "transcribezero"))
+from transcribezero.__main__ import main
+
+signal.signal(signal.SIGTERM, signal.default_int_handler)
+raise SystemExit(main())

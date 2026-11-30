@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TranscribeZero
+Comment=Record voice notes and transcribe them with your Ollama server
+Exec=/usr/bin/transcribezero
+Icon=/usr/share/APPLaunch/share/images/transcribezero.png
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupNotify=false

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=TranscribeZero Desktop
+Comment=Export and read Cardputer Zero recordings
+Exec=/usr/bin/transcribezero-desktop
+Icon=transcribezero-desktop
+Terminal=false
+Categories=AudioVideo;Audio;

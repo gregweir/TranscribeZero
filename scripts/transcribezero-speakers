@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Add editable speaker labels to an exported TranscribeZero recording."""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from urllib.request import urlopen
+import wave
+import zipfile
+
+RELEASES = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+SEGMENTATION = (
+    RELEASES + "speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
+    "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488",
+    "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+)
+EMBEDDING = (
+    RELEASES + "speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
+    "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012",
+)
+NEMOTRON_RUNTIME_VERSION = "0.3.0"
+NEMOTRON_RUNTIME_SHA256 = {
+    ("linux", "x86_64"): "255f12b722ab15b2a38a51cf125d56e3fa97058b528f7e895b39d6a473deb06e",
+    ("linux", "aarch64"): "56858eaf50d19b05902c043f65d0057352bdc107ae380c41053bfbddfc204bf1",
+    ("windows", "x86_64"): "4ed9740e361e4653f56c3dce7d1e81883a1c8b831c1bd7d01567fff1130b5b05",
+}
+NEMOTRON_MODEL = "Nemotron-3-Diarization.q8_0.gguf"
+NEMOTRON_MODEL_URL = ("https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/"
+                      "52a432672732425e4c19765b9fec9b5810e6f4ba/" + NEMOTRON_MODEL)
+NEMOTRON_MODEL_SHA256 = "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1"
+NAME_WORD = r"[^\W\d_]+(?:[-'’][^\W\d_]+)*"
+ADDITIONAL_NAME_WORD = rf"(?:[ \t]+{NAME_WORD})"
+PERSON_NAME = rf"(?P<name>{NAME_WORD}{ADDITIONAL_NAME_WORD}{{0,3}})"
+SELF_INTRODUCTIONS = tuple(
+    re.compile(rf"(?:^|(?<=[.!?])\s+)\s*(?:(?:hi|hello|hey)[,.!]?[ \t]+)?"
+               rf"{phrase}(?=[.!,;](?:\s|$)|\s*$)", re.IGNORECASE)
+    for phrase in (
+        rf"my name is\s+{PERSON_NAME}",
+        rf"this is\s+{PERSON_NAME}\s+speaking",
+    )
+)
+QUOTED_TEXT = re.compile(r'''“[^”]*(?:”|$)|"[^"]*(?:"|$)|‘.*?(?:’(?!\w)|$)|(?<!\w)'.*?(?:'(?!\w)|$)''')
+
+
+def models_directory():
+    root = os.environ.get("XDG_DATA_HOME")
+    if os.name == "nt" and not root:
+        root = os.environ.get("LOCALAPPDATA")
+    root = root or Path.home() / ".local" / "share"
+    return Path(root) / "transcribezero" / "speaker-models"
+
+
+def lock_for_update(lock):
+    if os.name == "nt":
+        import msvcrt
+
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for block in iter(lambda: file.read(262144), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def download(url, path, digest):
+    with urlopen(url, timeout=30) as response, path.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    if sha256(path) != digest:
+        raise ValueError(f"Unexpected checksum for {path.name}")
+
+
+def nemotron_platform():
+    system, arch = platform.system().lower(), platform.machine().lower()
+    target = system, "x86_64" if arch == "amd64" else arch
+    if target in NEMOTRON_RUNTIME_SHA256:
+        return target
+    raise ValueError("Nemotron requires 64-bit x86 or ARM Linux, or 64-bit x86 Windows.")
+
+
+def nemotron_paths(models_dir):
+    system, arch = nemotron_platform()
+    release = f"nemo-speech-{NEMOTRON_RUNTIME_VERSION}-{system}-{arch}-cpu"
+    root = models_dir / "nemotron"
+    binary = "nemo-speech.exe" if system == "windows" else "nemo-speech"
+    return root / release / "bin" / binary, root / NEMOTRON_MODEL
+
+
+def extract_runtime(archive, work, release):
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as package:
+            for item in package.infolist():
+                path = PurePosixPath(item.filename)
+                if (not path.parts or path.parts[0] != release or ".." in path.parts
+                        or any("\\" in part or ":" in part for part in path.parts)):
+                    raise ValueError("Unexpected path in the Nemotron runtime archive.")
+                if not item.is_dir():
+                    destination = work.joinpath(*path.parts)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    with package.open(item) as source, destination.open("xb") as output:
+                        shutil.copyfileobj(source, output)
+        return
+    # Materialize the runtime files, including library aliases, inside the staging directory.
+    with tarfile.open(archive, "r:gz") as package:
+        for member in package:
+            path = PurePosixPath(member.name)
+            if not path.parts or path.parts[0] != release or ".." in path.parts:
+                raise ValueError("Unexpected path in the Nemotron runtime archive.")
+            if member.isdir():
+                continue
+            if not (member.isfile() or member.issym() or member.islnk()):
+                raise ValueError("Unexpected file type in the Nemotron runtime archive.")
+            destination = work.joinpath(*path.parts)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with package.extractfile(member) as source, destination.open("xb") as output:
+                shutil.copyfileobj(source, output)
+            destination.chmod(0o700 if member.mode & 0o100 else 0o600)
+
+
+def setup_nemotron(destination):
+    executable, model = nemotron_paths(destination)
+    model.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (model.parent / ".setup.lock").open("a") as lock:
+        lock_for_update(lock)
+        with tempfile.TemporaryDirectory(prefix=".setup-", dir=model.parent) as staging:
+            work = Path(staging)
+            if not model.is_file() or sha256(model) != NEMOTRON_MODEL_SHA256:
+                download(NEMOTRON_MODEL_URL, work / model.name, NEMOTRON_MODEL_SHA256)
+                (work / model.name).replace(model)
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                runtime = executable.parent.parent
+                target = nemotron_platform()
+                suffix = ".zip" if target[0] == "windows" else ".tar.gz"
+                archive_name = runtime.name + suffix
+                release_url = f"https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v{NEMOTRON_RUNTIME_VERSION}"
+                download(f"{release_url}/{archive_name}", work / archive_name,
+                         NEMOTRON_RUNTIME_SHA256[target])
+                extract_runtime(work / archive_name, work, runtime.name)
+                staged = work / runtime.name
+                if not os.access(staged / "bin" / executable.name, os.X_OK):
+                    raise ValueError("The Nemotron runtime is missing its executable.")
+                previous = work / "previous"
+                if runtime.exists():
+                    runtime.rename(previous)
+                try:
+                    staged.rename(runtime)
+                except OSError:
+                    if previous.exists():
+                        previous.rename(runtime)
+                    raise
+
+
+def setup_sherpa(destination):
+    with tempfile.TemporaryDirectory(prefix=".models-", dir=destination) as scratch:
+        work = Path(scratch)
+        seg = destination / "segmentation.onnx"
+        if not seg.is_file() or sha256(seg) != SEGMENTATION[2]:
+            archive = work / "segmentation.tar.bz2"
+            download(SEGMENTATION[0], archive, SEGMENTATION[1])
+            extracted = work / "segmentation.onnx"
+            with tarfile.open(archive, "r:bz2") as package:
+                with package.extractfile("sherpa-onnx-pyannote-segmentation-3-0/model.onnx") as model:
+                    with extracted.open("wb") as output:
+                        shutil.copyfileobj(model, output)
+            if sha256(extracted) != SEGMENTATION[2]:
+                raise ValueError("Unexpected speaker segmentation model checksum")
+            extracted.replace(seg)
+        emb = destination / "embedding.onnx"
+        if not emb.is_file() or sha256(emb) != EMBEDDING[1]:
+            extracted = work / "embedding.onnx"
+            download(EMBEDDING[0], extracted, EMBEDDING[1])
+            extracted.replace(emb)
+
+
+def setup(args):
+    destination = args.models_dir
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.detector == "nemotron":
+        setup_nemotron(destination)
+    else:
+        setup_sherpa(destination)
+    whisper_model(args, offline=False)
+    print(f"Speaker models ready in {destination}")
+
+
+def whisper_model(args, offline):
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    from faster_whisper import WhisperModel
+    return WhisperModel(args.whisper_model, device="cpu", compute_type="int8",
+                        cpu_threads=args.threads, download_root=str(args.models_dir / "whisper"),
+                        local_files_only=offline)
+
+
+def label_words(words, spans):
+    """Assign words to the speaker with clear coverage of their timestamp."""
+    spans = sorted(spans)
+    first = 0
+    identities = {}
+    groups = []
+    for start, end, text in words:
+        while first < len(spans) and spans[first][1] <= start:
+            first += 1
+        coverage = {}
+        for index in range(first, len(spans)):
+            begin, stop, speaker = spans[index]
+            if begin > end:
+                break
+            amount = (float(begin <= start < stop) if start == end
+                      else min(end, stop) - max(start, begin))
+            if amount > 0:
+                coverage[speaker] = max(amount, coverage.get(speaker, 0))
+        candidates = sorted(coverage, key=coverage.get, reverse=True)
+        speaker_id = None
+        if candidates:
+            best = candidates[0]
+            second = coverage[candidates[1]] if len(candidates) > 1 else 0
+            duration = end - start
+            # ASR timestamps can start just outside the detected turn.
+            tolerance = min(.02, duration * .05)
+            if coverage[best] >= duration / 2 - tolerance and coverage[best] - second > .001:
+                speaker_id = identities.setdefault(best, len(identities) + 1)
+        if (groups and groups[-1]["speaker"] == speaker_id
+                and start - groups[-1]["end"] <= 1 and len(groups[-1]["text"]) < 360):
+            groups[-1]["text"] += text
+            groups[-1]["end"] = end
+        else:
+            groups.append({"start": start, "end": end, "speaker": speaker_id, "text": text})
+    for group in groups:
+        group["text"] = group["text"].strip()
+    return [group for group in groups if group["text"]]
+
+
+def read_pcm(path, rate):
+    try:
+        with wave.open(str(path), "rb") as recording:
+            if (recording.getframerate(), recording.getnchannels(), recording.getsampwidth()) != (rate, 1, 2):
+                raise ValueError("Select a 16 kHz, 16-bit mono WAV exported from TranscribeZero.")
+            samples = recording.readframes(recording.getnframes())
+            if len(samples) != recording.getnframes() * 2:
+                raise ValueError("The WAV data is shorter than its header indicates.")
+            return samples
+    except (EOFError, wave.Error) as error:
+        raise ValueError("Could not read the recording as a PCM WAV.") from error
+
+
+def sherpa_spans(args, samples):
+    import sherpa_onnx
+
+    segmentation = args.models_dir / "segmentation.onnx"
+    embedding = args.models_dir / "embedding.onnx"
+    if not segmentation.is_file() or not embedding.is_file():
+        raise ValueError("Speaker models are missing. Run setup first.")
+    config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
+        segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
+            pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(segmentation)),
+            num_threads=args.threads,
+        ),
+        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(embedding), num_threads=args.threads),
+        clustering=sherpa_onnx.FastClusteringConfig(num_clusters=args.speaker_count or -1, threshold=.5),
+        min_duration_on=.3,
+        min_duration_off=.5,
+    )
+    if not config.validate():
+        raise ValueError("The speaker models could not be configured.")
+    diarizer = sherpa_onnx.OfflineSpeakerDiarization(config)
+    return [(turn.start, turn.end, turn.speaker) for turn in diarizer.process(samples).sort_by_start_time()]
+
+
+def nemotron_spans(args):
+    executable, model = nemotron_paths(args.models_dir)
+    if not executable.is_file() or not model.is_file():
+        raise ValueError("Set up Nemotron in TranscribeZero Desktop before labelling speakers.")
+    result = subprocess.run([
+        executable, "diarize", args.audio, "--model", model, "--device", "cpu",
+        "--preset", "v3-offline", "--format", "json",
+    ], capture_output=True, encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+       env={**os.environ, "OMP_NUM_THREADS": str(args.threads)})
+    if result.returncode:
+        raise ValueError("Nemotron could not read the recording or start its local runtime.")
+    return [(turn["start"], turn["end"], turn["speaker"]) for turn in json.loads(result.stdout)["segments"]]
+
+
+def infer(args):
+    import numpy
+
+    raw = read_pcm(args.audio, 16000)
+    samples = numpy.frombuffer(raw, dtype="<i2").astype(numpy.float32) / 32768.0
+    if not len(samples):
+        raise ValueError("The recording contains no audio.")
+    spans = nemotron_spans(args) if args.detector == "nemotron" else sherpa_spans(args, samples)
+    model = whisper_model(args, offline=True)
+    segments, _ = model.transcribe(samples, language=args.language, word_timestamps=True, vad_filter=True)
+    words = ((word.start, word.end, word.word) for segment in segments for word in (segment.words or ()))
+    return label_words(words, spans)
+
+
+def turn_time(turn):
+    hours, seconds = divmod(int(turn["start"]), 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02}"
+
+
+def speaker_name(number, names):
+    return "Unassigned" if number is None else names.get(str(number), f"Speaker {number}")
+
+
+def render(annotation):
+    return "".join(f"{turn_time(turn)}  {speaker_name(turn['speaker'], annotation['names'])}: {turn['text']}\n"
+                   for turn in annotation["turns"])
+
+
+def suggest_names(annotation: dict) -> dict[int, str]:
+    """Find clear spoken self-introductions for speakers without a saved name."""
+    candidates = {}
+    for turn in annotation["turns"]:
+        speaker = turn["speaker"]
+        if speaker is None or str(speaker) in annotation["names"]:
+            continue
+        text = QUOTED_TEXT.sub("\x00", turn["text"])
+        for introduction in SELF_INTRODUCTIONS:
+            for match in introduction.finditer(text):
+                words = match["name"].split()
+                if all(word[0].isupper() and any(letter.islower() for letter in word) for word in words):
+                    name = " ".join(words)
+                    spelling_key = name.casefold().replace("’", "'")
+                    if not spelling_key.endswith("'s"):
+                        candidates.setdefault(speaker, {}).setdefault(spelling_key, name)
+
+    occurrences = Counter(name for names in candidates.values() for name in names)
+    suggestions = {}
+    for speaker, names in candidates.items():
+        if len(names) == 1:
+            name, spelling = next(iter(names.items()))
+            if occurrences[name] == 1:
+                suggestions[speaker] = spelling
+    return suggestions
+
+
+def write_text(path, text):
+    output = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temporary = Path(output.name)
+    try:
+        with output:
+            output.write(text)
+            output.flush()
+            os.fsync(output.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def save_annotation(audio, annotation):
+    text = render(annotation)
+    write_text(audio.with_suffix(".speakers.json"), json.dumps(annotation, ensure_ascii=False, indent=2) + "\n")
+    write_text(audio.with_suffix(".speakers.txt"), text)
+
+
+def archive_labels(audio, existing):
+    history = audio.parent / ".transcribezero-speaker-history"
+    history.mkdir(mode=0o700, exist_ok=True)
+    revision = Path(tempfile.mkdtemp(prefix=audio.stem[:64] + "-", dir=history))
+    for path in existing:
+        shutil.copyfile(path, revision / path.name)
+
+
+def assign_speaker(annotation, args):
+    turns = annotation["turns"]
+    if args.turn > len(turns):
+        raise ValueError("There is no turn with that number.")
+    selected = turns[args.turn - 1]
+    source = selected["speaker"]
+    speakers = {turn["speaker"] for turn in turns if turn["speaker"] is not None}
+    if args.speaker == "new":
+        target = max(speakers.union(map(int, annotation["names"])), default=0) + 1
+    else:
+        number = int(args.speaker)
+        if number and number not in speakers:
+            raise ValueError("Choose an existing speaker, 0 for Unassigned, or new.")
+        target = number or None
+    if args.all_turns:
+        if source is None:
+            raise ValueError("Select a numbered speaker to change all its turns.")
+        for turn in turns:
+            if turn["speaker"] == source:
+                turn["speaker"] = target
+    else:
+        selected["speaker"] = target
+
+
+def recording_command(args):
+    if args.audio.suffix.lower() != ".wav":
+        raise ValueError("Select an exported WAV recording.")
+    companion = args.audio.with_suffix(".speakers.json")
+    if args.mode == "suggest-names":
+        annotation = json.loads(companion.read_text(encoding="utf-8"))
+        for speaker, name in sorted(suggest_names(annotation).items()):
+            print(f"Speaker {speaker}: {name}")
+        return
+    if args.mode == "show" and not args.write:
+        print(render(json.loads(companion.read_text(encoding="utf-8"))), end="")
+        return
+    if args.mode == "label" and not args.audio.is_file():
+        raise ValueError("The WAV recording does not exist.")
+    lock_path = args.audio.with_name(f".{args.audio.name}.speakers.lock")
+    with lock_path.open("a") as lock:
+        lock_for_update(lock)
+        if args.mode == "label":
+            existing = [path for path in (companion, args.audio.with_suffix(".speakers.txt")) if path.exists()]
+            if existing and not args.replace:
+                raise ValueError("Speaker labels already exist. Use label --replace to run detection again.")
+            annotation = {"names": {}, "turns": infer(args)}
+            if args.detector == "nemotron":
+                annotation["detector"] = "nemotron"
+            if existing:
+                archive_labels(args.audio, existing)
+        elif args.mode == "show":
+            write_text(args.audio.with_suffix(".speakers.txt"), render(json.loads(companion.read_text(encoding="utf-8"))))
+        elif args.mode == "assign":
+            if args.revision and sha256(companion) != args.revision:
+                raise ValueError("The speaker labels changed. Reopen the editor and try again.")
+            annotation = json.loads(companion.read_text(encoding="utf-8"))
+            assign_speaker(annotation, args)
+            existing = (companion, args.audio.with_suffix(".speakers.txt"))
+            archive_labels(args.audio, [path for path in existing if path.exists()])
+        else:
+            annotation = json.loads(companion.read_text(encoding="utf-8"))
+            if args.speaker not in {turn["speaker"] for turn in annotation["turns"]}:
+                raise ValueError(f"There is no Speaker {args.speaker} in this recording.")
+            name = args.name.strip()
+            if not name or len(name) > 80 or any(ord(character) < 32 for character in name):
+                raise ValueError("Enter a name on one line, up to 80 characters.")
+            annotation["names"][str(args.speaker)] = name
+        if args.mode != "show":
+            save_annotation(args.audio, annotation)
+    print(f"Speaker transcript: {args.audio.with_suffix('.speakers.txt')}")
+
+
+def positive_integer(value):
+    value = int(value)
+    if value < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return value
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="mode", required=True)
+    prepare = commands.add_parser("setup", help="download the local speaker and transcription models")
+    label = commands.add_parser("label", help="write a timestamped transcript with speaker labels")
+    label.add_argument("audio", type=Path)
+    label.add_argument("--speaker-count", type=positive_integer, help="optional known number of speakers")
+    label.add_argument("--replace", action="store_true", help="archive the current labels and run detection again")
+    label.add_argument("--language", help="optional speech language, such as en")
+    rename = commands.add_parser("rename", help="assign a display name to a speaker in one recording")
+    rename.add_argument("audio", type=Path)
+    rename.add_argument("speaker", type=positive_integer)
+    rename.add_argument("name")
+    assign = commands.add_parser("assign", help="correct the speaker on one turn or merge a label")
+    assign.add_argument("audio", type=Path)
+    assign.add_argument("turn", type=positive_integer, help="one-based turn number in the speaker transcript")
+    assign.add_argument("speaker", help="an existing speaker number, 0 for Unassigned, or new")
+    assign.add_argument("--all-turns", action="store_true", help="change every turn with the selected speaker label")
+    assign.add_argument("--revision", help=argparse.SUPPRESS)
+    show = commands.add_parser("show", help="print the timestamped speaker transcript")
+    show.add_argument("audio", type=Path)
+    show.add_argument("--write", action="store_true", help="rebuild the speaker text file from saved labels")
+    suggest = commands.add_parser("suggest-names", help="print possible speaker names from self-introductions")
+    suggest.add_argument("audio", type=Path)
+    for command in (prepare, label):
+        command.add_argument("--models-dir", type=Path, default=models_directory())
+        command.add_argument("--detector", choices=("sherpa", "nemotron"), default="sherpa")
+        command.add_argument("--whisper-model", default="base")
+        command.add_argument("--threads", type=positive_integer, default=min(4, os.cpu_count() or 1))
+    args = parser.parse_args(argv)
+    if args.mode == "label" and args.detector == "nemotron" and args.speaker_count:
+        parser.error("--speaker-count requires the standard detector")
+    os.umask(0o077)
+    try:
+        if args.mode == "setup":
+            setup(args)
+        else:
+            recording_command(args)
+    except ModuleNotFoundError as error:
+        print(f"Install the optional speaker dependencies first ({error.name}).", file=sys.stderr)
+        return 1
+    except (KeyError, TypeError, OSError, ValueError, RuntimeError, tarfile.TarError, zipfile.BadZipFile) as error:
+        print(f"TranscribeZero speakers: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
