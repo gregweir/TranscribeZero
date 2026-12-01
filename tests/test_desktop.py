@@ -1,3 +1,5 @@
+from http.client import HTTPConnection
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -117,6 +119,64 @@ class DesktopTests(unittest.TestCase):
         with patch.object(self.tools, "run_command", return_value="ready") as launch:
             self.tools.label(recording, "", replace=True, detector="nemotron")
         self.assertEqual(launch.call_args.args[0][2:], ["label", recording, "--replace", "--detector", "nemotron"])
+
+
+    def test_translation_directions_save_separately_and_keep_recording_intact(self):
+        languages = self.desktop["TRANSLATION_LANGUAGES"]
+        self.assertEqual(set(languages), {
+            "en-CA", "fr-CA", "fr", "ar", "yue-Hant-HK", "it", "ja", "ko", "zh-Hans",
+            "pa-Guru", "pa-Arab", "ru", "es", "tl", "vi",
+        })
+        recording = self.home / "interview.wav"
+        recording.write_bytes(b"audio fixture")
+        original = recording.with_suffix(".txt")
+        original.write_text("Bonjour.", encoding="utf-8")
+        previous = recording.with_suffix(".translation.fr-CA.es.txt")
+        previous.write_text("Hola.\n", encoding="utf-8")
+
+        with patch.object(self.tools, "translate_chunk", return_value="Hello.") as translate:
+            output = self.tools.translate(recording, "fr-CA", "en-CA", lambda _status: None)
+
+        translate.assert_called_once_with("Bonjour.", "fr-CA", "en-CA")
+        self.assertEqual(output.name, "interview.translation.fr-CA.en-CA.txt")
+        self.assertEqual(output.read_text(encoding="utf-8"), "Hello.\n")
+        self.assertEqual(previous.read_text(encoding="utf-8"), "Hola.\n")
+        self.assertEqual(original.read_text(encoding="utf-8"), "Bonjour.")
+        self.assertEqual(recording.read_bytes(), b"audio fixture")
+
+    def test_translation_failure_keeps_previous_output(self):
+        recording = self.home / "interview.wav"
+        recording.with_suffix(".txt").write_text("First paragraph.\n\nSecond paragraph.", encoding="utf-8")
+        previous = recording.with_suffix(".translation.en-CA.fr-CA.txt")
+        previous.write_text("Earlier translation.\n", encoding="utf-8")
+        progress = []
+        with patch.object(self.tools, "translate_chunk", side_effect=["Premier.", ValueError("Server stopped")]):
+            with self.assertRaisesRegex(ValueError, "Server stopped"):
+                self.tools.translate(recording, "en-CA", "fr-CA", progress.append)
+        self.assertEqual(len(progress), 2)
+        self.assertEqual(previous.read_text(encoding="utf-8"), "Earlier translation.\n")
+
+    def test_punjabi_uses_alternate_model_and_rejects_the_wrong_script(self):
+        payload = BytesIO(json.dumps({"message": {"content": "यह बैठक कल है।"},
+                                     "done_reason": "stop"}).encode())
+        payload.status = 200
+        with patch.object(HTTPConnection, "getresponse", return_value=payload):
+            with patch.object(HTTPConnection, "request") as request:
+                with self.assertRaisesRegex(ValueError, "Gurmukhi"):
+                    self.tools.translate_chunk("The meeting is tomorrow.", "en-CA", "pa-Guru")
+        verb, path, body, _headers = request.call_args.args
+        self.assertEqual((verb, path), ("POST", "/api/chat"))
+        self.assertEqual(json.loads(body)["model"], "gemma4:e4b")
+
+    def test_translation_server_is_saved_separately_from_export_settings(self):
+        self.assertEqual(self.tools.translation_url, "http://127.0.0.1:11434")
+        self.tools.save_translation_server(" https://ollama.example.test:8443/ollama/ ")
+        loaded = self.desktop["Workstation"](self.tools.config_path)
+        self.assertEqual(loaded.translation_url, "https://ollama.example.test:8443/ollama")
+        self.assertFalse(loaded.config_path.exists())
+        with self.assertRaisesRegex(ValueError, "Ollama server"):
+            loaded.save_translation_server("https://user:secret@ollama.example.test")
+        self.assertEqual(loaded.translation_url, "https://ollama.example.test:8443/ollama")
 
 
 if __name__ == "__main__":

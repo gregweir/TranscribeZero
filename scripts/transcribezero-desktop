@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import importlib
 import json
 import os
@@ -11,13 +12,42 @@ from queue import Empty, Queue
 import runpy
 import subprocess
 import sys
+from textwrap import wrap
 from threading import Thread
 from types import SimpleNamespace
+from unicodedata import name as unicode_name
+from urllib.parse import urlsplit
 
 
 SCRIPTS = Path(__file__).resolve().parent
 WORKERS = {"transcribezero-export": "transcribezero_export_worker",
            "transcribezero-speakers": "transcribezero_speakers_worker"}
+TRANSLATION_LANGUAGES = {
+    "en-CA": "English",
+    "fr-CA": "Canadian French",
+    "ar": "Arabic",
+    "yue-Hant-HK": "Cantonese (experimental)",
+    "fr": "French",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "zh-Hans": "Mandarin Chinese (Simplified)",
+    "pa-Guru": "Punjabi (Gurmukhi)",
+    "pa-Arab": "Punjabi (Shahmukhi, experimental)",
+    "ru": "Russian",
+    "es": "Spanish",
+    "tl": "Tagalog",
+    "vi": "Vietnamese",
+}
+TRANSLATION_MODEL = "translategemma:4b"
+DEFAULT_TRANSLATION_URL = "http://127.0.0.1:11434"
+TRANSLATION_ALTERNATE_MODEL = "gemma4:e4b"
+TRANSLATION_ALTERNATE_LANGUAGES = {
+    "pa-Guru": "Punjabi in Gurmukhi script",
+    "pa-Arab": "Punjabi in Shahmukhi script",
+    "tl": "Tagalog",
+    "yue-Hant-HK": "colloquial Hong Kong Cantonese in traditional Chinese characters",
+}
 
 
 def console_python():
@@ -40,11 +70,21 @@ def load_worker(script):
 
 
 class Workstation:
-    def __init__(self, config_path=None):
+    def __init__(self, config_path=None, translation_port=None):
         self.export_tools = load_worker("transcribezero-export")
         self.speakers = load_worker("transcribezero-speakers")
         self.config_path = config_path if config_path is not None else self.export_tools["config_path"]()
         self.speaker_environment = self.speakers["models_directory"]().parent / "speaker-env"
+        self.translation_config = self.config_path.with_suffix(".translation-url")
+        self.translation_url = DEFAULT_TRANSLATION_URL
+        if translation_port is not None:
+            self.translation_url = f"http://127.0.0.1:{translation_port}"
+        else:
+            try:
+                self.translation_url = self.translation_endpoint(
+                    self.translation_config.read_text(encoding="utf-8")).geturl()
+            except (OSError, ValueError):
+                pass
 
     def default_settings(self):
         return {"host": "", "destination": str(Path.home() / "Documents" / "TranscribeZero"),
@@ -98,6 +138,101 @@ class Workstation:
         if not original.is_file():
             return "The original transcript is unavailable. Sync on the Zero and export again when it is ready."
         return original.read_text(encoding="utf-8", errors="replace") or "The original transcript is empty."
+
+    @staticmethod
+    def translation_path(audio, source, target):
+        if source not in TRANSLATION_LANGUAGES or target not in TRANSLATION_LANGUAGES or source == target:
+            raise ValueError("Choose two different translation languages.")
+        return audio.with_suffix(f".translation.{source}.{target}.txt")
+
+    @staticmethod
+    def translation_endpoint(url):
+        message = "Enter an HTTP or HTTPS Ollama server address without credentials, a query, or a fragment."
+        url = url.strip().rstrip("/")
+        try:
+            endpoint = urlsplit(url)
+            port = endpoint.port
+        except ValueError as error:
+            raise ValueError(message) from error
+        if (endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.username is not None
+                or "?" in url or "#" in url or any(char.isspace() for char in url) or port == 0):
+            raise ValueError(message)
+        return endpoint
+
+    def save_translation_server(self, url):
+        endpoint = self.translation_endpoint(url)
+        self.translation_config.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.speakers["write_text"](self.translation_config, endpoint.geturl() + "\n")
+        self.translation_url = endpoint.geturl()
+
+    def translate_chunk(self, text, source, target):
+        source_name = TRANSLATION_ALTERNATE_LANGUAGES.get(source, TRANSLATION_LANGUAGES[source])
+        target_name = TRANSLATION_ALTERNATE_LANGUAGES.get(target, TRANSLATION_LANGUAGES[target])
+        if source in TRANSLATION_ALTERNATE_LANGUAGES or target in TRANSLATION_ALTERNATE_LANGUAGES:
+            model = TRANSLATION_ALTERNATE_MODEL
+            messages = [
+                {"role": "system", "content": f"Translate from {source_name} into {target_name}. "
+                 "Preserve meaning and details. Return only the translation."},
+                {"role": "user", "content": text},
+            ]
+        else:
+            model = TRANSLATION_MODEL
+            prompt = (
+                f"You are a professional {source_name} ({source}) to {target_name} ({target}) translator. "
+                f"Your goal is to accurately convey the meaning and nuances of the original {source_name} text "
+                f"while adhering to {target_name} grammar, vocabulary, and cultural sensitivities.\n"
+                f"Produce only the {target_name} translation, without any additional explanations or commentary. "
+                f"Please translate the following {source_name} text into {target_name}:\n\n\n{text}"
+            )
+            messages = [{"role": "user", "content": prompt}]
+        body = json.dumps({
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 1600},
+        })
+        endpoint = self.translation_endpoint(self.translation_url)
+        connection = HTTPSConnection if endpoint.scheme == "https" else HTTPConnection
+        server = connection(endpoint.hostname, endpoint.port, timeout=120)
+        try:
+            server.request("POST", endpoint.path + "/api/chat", body, {"Content-Type": "application/json"})
+            response = server.getresponse()
+            if response.status == 404:
+                raise ValueError(f"Check the Ollama server address and install {model} on that server.")
+            if response.status != 200:
+                raise ValueError(f"Ollama returned HTTP {response.status}.")
+            payload = json.load(response)
+            translated = payload["message"]["content"].strip()
+        except (OSError, HTTPException) as error:
+            raise ValueError(f"Could not complete a translation on the Ollama server. {error}") from error
+        except (AttributeError, KeyError, TypeError, json.JSONDecodeError) as error:
+            raise ValueError("Ollama returned an invalid translation response.") from error
+        finally:
+            server.close()
+        if not translated or payload.get("done_reason") != "stop":
+            raise ValueError("Ollama returned an empty or incomplete translation.")
+        expected_script = {"pa-Guru": "GURMUKHI", "pa-Arab": "ARABIC"}.get(target)
+        if expected_script and any(letter.isalpha() for letter in text):
+            if not any(unicode_name(letter, "").startswith(expected_script + " LETTER") for letter in translated):
+                raise ValueError(f"Ollama did not return text in {target_name}.")
+        return translated
+
+    def translate(self, audio, source, target, progress):
+        output = self.translation_path(audio, source, target)
+        original = audio.with_suffix(".txt")
+        text = original.read_text(encoding="utf-8")
+        chunks = [part for paragraph in text.split("\n\n") for part in wrap(paragraph, width=1000)]
+        if not chunks:
+            raise ValueError("The original transcript is empty.")
+        results = []
+        for index, chunk in enumerate(chunks, 1):
+            progress(f"Translating part {index} of {len(chunks)}…")
+            results.append(self.translate_chunk(chunk, source, target))
+        if original.read_text(encoding="utf-8") != text:
+            raise ValueError("The original transcript changed during translation. Try again.")
+        self.speakers["write_text"](output, "\n\n".join(results) + "\n")
+        return output
 
     @staticmethod
     def has_labels(audio):
@@ -245,6 +380,7 @@ class DesktopWindow:
         self.original_text.pack(fill="both", expand=True)
         self.labelled_text = ScrolledText(self.speakers_tab, height=10, width=32, wrap="word", state="disabled")
         self.labelled_text.pack(fill="both", expand=True)
+        self.add_translation_tab(ScrolledText, ttk)
 
         label_actions = ttk.Frame(self.speakers_tab)
         label_actions.pack(fill="x", pady=(8, 0))
@@ -428,10 +564,100 @@ class DesktopWindow:
             self.speaker.set("")
         self.display(self.original_text, original)
         self.display(self.labelled_text, labelled)
+        self.refresh_translation()
         self.label_button.configure(text="Re-label Speakers…" if audio and self.tools.has_labels(audio)
                                     else "Label Speakers")
         self.show_name()
         self.update_buttons()
+
+    def add_translation_tab(self, text_widget, ttk):
+        self.translation_tab = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(self.translation_tab, text="Translation")
+        controls = ttk.Frame(self.translation_tab)
+        controls.pack(fill="x", pady=(0, 8))
+        controls.columnconfigure(1, weight=1)
+        choices = tuple(TRANSLATION_LANGUAGES.values())
+        ttk.Label(controls, text="Transcript language").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.translation_source = ttk.Combobox(controls, values=choices, width=25, state="readonly")
+        self.translation_source.grid(row=0, column=1, sticky="ew")
+        self.translation_source.set(TRANSLATION_LANGUAGES["en-CA"])
+        ttk.Label(controls, text="Translate to").grid(row=1, column=0, sticky="w", padx=(0, 8))
+        self.translation_target = ttk.Combobox(controls, values=choices, width=25, state="readonly")
+        self.translation_target.grid(row=1, column=1, sticky="ew")
+        self.translation_target.set(TRANSLATION_LANGUAGES["fr-CA"])
+        for menu in (self.translation_source, self.translation_target):
+            menu.bind("<<ComboboxSelected>>", self.refresh_translation)
+        self.translate_button = ttk.Button(controls, text="Translate", command=self.translate)
+        self.translate_button.grid(row=1, column=2, padx=(8, 0))
+        ttk.Label(controls, text="Ollama server").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
+        self.translation_server = ttk.Entry(controls)
+        self.translation_server.insert(0, self.tools.translation_url)
+        self.translation_server.grid(row=2, column=1, sticky="ew", pady=(6, 0))
+        self.save_translation_button = ttk.Button(controls, text="Save Server", command=self.save_translation_server)
+        self.save_translation_button.grid(row=2, column=2, padx=(8, 0), pady=(6, 0))
+        self.translated_text = text_widget(self.translation_tab, height=10, width=32,
+                                           wrap="word", state="disabled")
+        self.translated_text.pack(fill="both", expand=True)
+
+    def translation_direction(self):
+        codes = tuple(TRANSLATION_LANGUAGES)
+        return codes[self.translation_source.current()], codes[self.translation_target.current()]
+
+    def refresh_translation(self, _event=None):
+        source, target = self.translation_direction()
+        audio = self.audio
+        text = "Choose a recording with an original transcript."
+        if audio and audio.with_suffix(".txt").is_file():
+            if source == target:
+                text = "Choose two different languages."
+            else:
+                try:
+                    text = self.tools.translation_path(audio, source, target).read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    text = "Select Translate to create a separate translation."
+                except (OSError, ValueError) as error:
+                    text = f"Could not open the translation. {error}"
+        self.display(self.translated_text, text)
+        self.update_translation_buttons()
+
+    def update_translation_buttons(self):
+        busy = self.finish_job is not None
+        self.translation_server.configure(state="disabled" if busy else "normal")
+        self.save_translation_button.configure(state="disabled" if busy else "normal")
+        for menu in (self.translation_source, self.translation_target):
+            menu.configure(state="disabled" if busy else "readonly")
+        source, target = self.translation_direction()
+        ready = self.audio and self.audio.with_suffix(".txt").is_file() and source != target
+        self.translate_button.configure(state="normal" if ready and not busy else "disabled")
+
+    def save_translation_server(self):
+        try:
+            self.tools.save_translation_server(self.translation_server.get())
+        except (OSError, ValueError) as error:
+            self.messagebox.showerror("Ollama server", str(error), parent=self.root)
+            return False
+        self.translation_server.delete(0, "end")
+        self.translation_server.insert(0, self.tools.translation_url)
+        self.status.set("Translation server saved.")
+        return True
+
+    def translate(self):
+        audio = self.audio
+        source, target = self.translation_direction()
+        output = self.tools.translation_path(audio, source, target)
+        if output.exists() and not self.messagebox.askokcancel(
+            "Replace translation", "Replace the saved translation for these languages?", parent=self.root,
+        ):
+            return
+        if self.translation_server.get().strip() != self.tools.translation_url and not self.save_translation_server():
+            return
+
+        def saved(path):
+            self.refresh_translation()
+            self.status.set(f"Translation saved to {path.name}.")
+
+        self.start_job(f"Translating {audio.name}…",
+                       lambda: self.tools.translate(audio, source, target, self.progress), saved)
 
     def setup_speakers(self):
         detector = self.speaker_detector()
@@ -605,6 +831,7 @@ class DesktopWindow:
         for widget in (self.name_entry, self.name_button):
             widget.configure(state=active if number is not None else "disabled")
         self.suggestion_button.configure(state=active if number in self.suggestions else "disabled")
+        self.update_translation_buttons()
 
     def progress(self, message):
         self.events.put(("progress", message))
@@ -657,7 +884,10 @@ def main(argv=None):
         return load_worker(argv[1])["main"](argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="use a different export settings file")
+    parser.add_argument("--translation-port", type=int, help="override the saved Ollama address with a local port")
     args = parser.parse_args(argv)
+    if args.translation_port is not None and not 1 <= args.translation_port <= 65535:
+        parser.error("--translation-port must be between 1 and 65535")
     os.umask(0o077)
     try:
         import tkinter as tk
@@ -669,7 +899,7 @@ def main(argv=None):
     except tk.TclError as error:
         print(f"TranscribeZero Workstation needs a graphical desktop. {error}", file=sys.stderr)
         return 1
-    DesktopWindow(root, Workstation(args.config))
+    DesktopWindow(root, Workstation(args.config, args.translation_port))
     root.mainloop()
     return 0
 

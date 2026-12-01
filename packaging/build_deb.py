@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "transcribezero"
 DESKTOP = "transcribezero-desktop"
 VERSION = "0.2.0-1"
+DESKTOP_VERSION = "0.3.0-1"
 MAINTAINER = "Greg Weir VA1GW <gweir@tartanleaf.com>"
 WORKSTATION_SCRIPTS = (DESKTOP, "transcribezero-export", "transcribezero-speakers")
 DOCUMENTATION = ("README.md", "docs/images/desktop-linux.png", "docs/images/desktop-windows.png")
@@ -84,7 +85,7 @@ def build(output, maintainer):
 
 
 def build_desktop(output, maintainer):
-    package = output / f"{DESKTOP}_{VERSION}_all.deb"
+    package = output / f"{DESKTOP}_{DESKTOP_VERSION}_all.deb"
     with tempfile.TemporaryDirectory(prefix=f"{DESKTOP}-") as temporary:
         staging = Path(temporary)
         paths = ("DEBIAN", "usr/bin", f"usr/lib/{DESKTOP}", "usr/share/applications",
@@ -92,11 +93,11 @@ def build_desktop(output, maintainer):
         for path in paths:
             (staging / path).mkdir(parents=True, exist_ok=True)
         (staging / "DEBIAN/control").write_text(
-            f"Package: {DESKTOP}\nVersion: {VERSION}\nSection: sound\nPriority: optional\n"
+            f"Package: {DESKTOP}\nVersion: {DESKTOP_VERSION}\nSection: sound\nPriority: optional\n"
             f"Architecture: all\nMaintainer: {maintainer}\n"
             "Depends: python3 (>= 3.9), python3-tk, python3-venv, openssh-client, rsync (>= 3), xdg-utils, ca-certificates\n"
             "Description: Desktop companion for the TranscribeZero recorder\n"
-            " Export, verify and read recordings from the Cardputer Zero.\n",
+            " Export, verify, read and translate recordings from the Cardputer Zero.\n",
             encoding="utf-8",
         )
         scripts = staging / f"usr/lib/{DESKTOP}"
@@ -113,7 +114,7 @@ def build_desktop(output, maintainer):
 
 
 def build_workstation_tools(output):
-    package = output / f"{NAME}_{VERSION}_workstation.tar.gz"
+    package = output / f"{NAME}_{DESKTOP_VERSION}_workstation.tar.gz"
     files = [(ROOT / name, name) for name in ("LICENSE", *DOCUMENTATION)]
     files.extend((ROOT / "scripts" / name, name) for name in WORKSTATION_SCRIPTS)
     with tarfile.open(package, "w:gz") as archive:
@@ -131,10 +132,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "dist")
     parser.add_argument("--maintainer", default=MAINTAINER)
+    parser.add_argument("--desktop-only", action="store_true", help="build only the desktop Debian package")
     arguments = parser.parse_args()
-    artifacts = (build(arguments.output, arguments.maintainer),
-                 build_desktop(arguments.output, arguments.maintainer),
-                 build_workstation_tools(arguments.output))
+    arguments.output.mkdir(parents=True, exist_ok=True)
+    if arguments.desktop_only:
+        artifacts = (build_desktop(arguments.output, arguments.maintainer),)
+    else:
+        artifacts = (build(arguments.output, arguments.maintainer),
+                     build_desktop(arguments.output, arguments.maintainer),
+                     build_workstation_tools(arguments.output))
     checksums = "".join(f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}\n" for file in artifacts)
     (arguments.output / "SHA256SUMS").write_text(checksums, encoding="ascii")
     for file in artifacts:

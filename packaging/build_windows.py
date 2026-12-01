@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from build_deb import ROOT, VERSION, copy_documentation, icon
+from build_deb import DESKTOP_VERSION, ROOT, copy_documentation, icon
 
 
 def build(output):
@@ -46,7 +46,7 @@ def build(output):
                            check=True, stdout=subprocess.DEVNULL)
         copy_documentation(distribution)
         shutil.copyfile(ROOT / "LICENSE", distribution / "LICENSE")
-        package = Path(shutil.make_archive(str(output / f"transcribezero-desktop_{VERSION}_windows-x64"),
+        package = Path(shutil.make_archive(str(output / f"transcribezero-desktop_{DESKTOP_VERSION}_windows-x64"),
                                            "zip", root_dir=distribution.parent, base_dir=distribution.name))
     with package.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
