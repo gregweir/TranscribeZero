@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "transcribezero"
 DESKTOP = "transcribezero-desktop"
 VERSION = "0.2.0-1"
-DESKTOP_VERSION = "0.3.0-1"
+DESKTOP_VERSION = "0.4.0~preview.1-1"
 MAINTAINER = "Greg Weir VA1GW <gweir@tartanleaf.com>"
 WORKSTATION_SCRIPTS = (DESKTOP, "transcribezero-export", "transcribezero-speakers")
 DOCUMENTATION = ("README.md", "docs/images/desktop-linux.png", "docs/images/desktop-windows.png")
@@ -97,7 +97,7 @@ def build_desktop(output, maintainer):
             f"Architecture: all\nMaintainer: {maintainer}\n"
             "Depends: python3 (>= 3.9), python3-tk, python3-venv, openssh-client, rsync (>= 3), xdg-utils, ca-certificates\n"
             "Description: Desktop companion for the TranscribeZero recorder\n"
-            " Export, verify, read and translate recordings from the Cardputer Zero.\n",
+            " Export and verify recordings, translate transcripts and generate reports.\n",
             encoding="utf-8",
         )
         scripts = staging / f"usr/lib/{DESKTOP}"

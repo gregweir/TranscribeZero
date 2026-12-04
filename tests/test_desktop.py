@@ -179,5 +179,73 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(loaded.translation_url, "https://ollama.example.test:8443/ollama")
 
 
+    def test_report_uses_saved_server_and_preserves_original_recording(self):
+        audio = self.home / "meeting.wav"
+        audio.write_bytes(b"synthetic audio")
+        transcript = audio.with_suffix(".txt")
+        transcript.write_text("Sam agreed to post the signs by Friday.", encoding="utf-8")
+        self.tools.save_translation_server("http://ollama.example.test:11434/local")
+        report = {"executive_summary": "The signs are ready.", "organized_notes": ["Signs — ready."],
+                  "decisions": [], "action_items": ["Sam will post the signs by Friday."], "open_questions": []}
+        payload = BytesIO(json.dumps({"message": {"content": json.dumps(report)}, "done_reason": "stop"}).encode())
+        payload.status = 200
+        with patch.object(HTTPConnection, "getresponse", return_value=payload):
+            with patch.object(HTTPConnection, "request") as request:
+                output = self.tools.generate_report(audio, lambda _status: None)
+
+        self.assertEqual(output, audio.with_suffix(".report.md"))
+        saved = output.read_text(encoding="utf-8")
+        self.assertIn("## Executive Summary\n\nThe signs are ready.", saved)
+        self.assertIn("## Organized Notes\n\n- Signs — ready.", saved)
+        self.assertIn("## Action Items\n\n- Sam will post the signs by Friday.", saved)
+        self.assertNotIn("## Open Questions", saved)
+        self.assertEqual(audio.read_bytes(), b"synthetic audio")
+        self.assertEqual(transcript.read_text(encoding="utf-8"), "Sam agreed to post the signs by Friday.")
+        verb, path, body, _headers = request.call_args.args
+        self.assertEqual((verb, path), ("POST", "/local/api/chat"))
+        self.assertEqual(json.loads(body)["model"], "gemma4:e4b")
+        self.assertEqual(json.loads(body)["format"]["type"], "object")
+        self.assertIn(transcript.read_text(), json.loads(body)["messages"][1]["content"])
+
+    def test_long_unbroken_unicode_transcript_is_split_without_losing_text(self):
+        transcript = "会議の議事録📝" * 2000
+        sections = list(self.tools.report_sections(transcript))
+        self.assertGreater(len(sections), 1)
+        self.assertTrue(all(len(section.encode("utf-8")) <= self.desktop["REPORT_SECTION_BYTES"] for section in sections))
+        self.assertEqual("".join(sections), transcript)
+
+    def test_report_combines_all_sections_and_preserves_previous_file_on_failure(self):
+        audio = self.home / "meeting.wav"
+        transcript = audio.with_suffix(".txt")
+        transcript.write_text("First topic.\n\n" * 1200 + "Closing decision.", encoding="utf-8")
+        output = audio.with_suffix(".report.md")
+        output.write_text("Earlier report.\n", encoding="utf-8")
+        report = {"executive_summary": "Earlier sections considered.", "organized_notes": [], "decisions": [],
+                  "action_items": [], "open_questions": []}
+        with patch.object(self.tools, "request_report", side_effect=[report, ValueError("Server stopped")]):
+            with self.assertRaisesRegex(ValueError, "Server stopped"):
+                self.tools.generate_report(audio, lambda _status: None)
+        self.assertEqual(output.read_text(encoding="utf-8"), "Earlier report.\n")
+
+        progress = []
+        with patch.object(self.tools, "request_report", return_value=report) as request:
+            self.tools.generate_report(audio, progress.append)
+        self.assertTrue(any("Closing decision." in call.args[0] for call in request.call_args_list))
+        self.assertTrue(request.call_args.kwargs["combine"])
+        self.assertTrue(any("Combining" in message for message in progress))
+
+    def test_invalid_report_output_keeps_previous_report(self):
+        audio = self.home / "meeting.wav"
+        audio.with_suffix(".txt").write_text("The next meeting is Monday.", encoding="utf-8")
+        previous = audio.with_suffix(".report.md")
+        previous.write_text("Earlier report.\n", encoding="utf-8")
+        reply = {"message": {"content": '{"executive_summary": "Missing notes."}'}, "done_reason": "stop"}
+        payload = BytesIO(json.dumps(reply).encode())
+        payload.status = 200
+        with patch.object(HTTPConnection, "getresponse", return_value=payload), patch.object(HTTPConnection, "request"):
+            with self.assertRaisesRegex(ValueError, "invalid report"):
+                self.tools.generate_report(audio, lambda _status: None)
+        self.assertEqual(previous.read_text(encoding="utf-8"), "Earlier report.\n")
+
 if __name__ == "__main__":
     unittest.main()

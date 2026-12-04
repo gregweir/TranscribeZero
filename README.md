@@ -120,6 +120,18 @@ ollama pull gemma4:e4b
 
 Cantonese and Punjabi in Shahmukhi are experimental. The translation picker works with text. Transcribing audio in the selected language depends on the speech model that produced the original transcript.
 
+## Generate a transcript report
+
+The report feature is available in **TranscribeZero Desktop 0.4.0 Preview 1**. Download the [Debian or Ubuntu package](https://github.com/gregweir/TranscribeZero/releases/download/v0.4.0-preview.1/transcribezero-desktop_0.4.0.preview.1-1_all.deb) or the [portable Windows 11 x64 ZIP](https://github.com/gregweir/TranscribeZero/releases/download/v0.4.0-preview.1/transcribezero-desktop_0.4.0.preview.1-1_windows-x64.zip). Use the [preview SHA-256 checksums](https://github.com/gregweir/TranscribeZero/releases/download/v0.4.0-preview.1/SHA256SUMS) to verify the download.
+
+Choose a recording with a saved transcript, open **Report**, and select **Generate Report**. The app uses the Ollama server saved under **Translation**. Install the report model on that server.
+
+```sh
+ollama pull gemma4:e4b
+```
+
+The report includes an executive summary and notes organized by topic. Decisions, action items, and open questions appear when the model finds them in the transcript. The app saves the report as `<recording>.report.md` next to the original transcript and WAV. You can keep browsing or playing recordings while it works. Review the report against the transcript before sharing it.
+
 ## Label speakers on your computer
 
 In the desktop companion, select **Set Up Speakers** once to download the optional libraries and models. Pick a recording, open **Speaker Transcript**, and select **Label Speakers**. If you know the number of speakers, enter it before labeling. Processing runs locally and can take time for long meetings.

@@ -48,7 +48,7 @@ class PackageTests(unittest.TestCase):
             subprocess.run([sys.executable, "packaging/build_deb.py", "--desktop-only", "--output", output],
                            check=True, capture_output=True)
             package, = Path(output).glob("transcribezero-desktop_*_all.deb")
-            self.assertEqual(package.name, "transcribezero-desktop_0.3.0-1_all.deb")
+            self.assertEqual(package.name, "transcribezero-desktop_0.4.0~preview.1-1_all.deb")
             self.assertEqual(list(Path(output).glob("*_arm64.deb")), [])
             fields = subprocess.check_output(["dpkg-deb", "-f", package, "Package", "Architecture", "Depends"])
             self.assertIn(b"Package: transcribezero-desktop", fields)
